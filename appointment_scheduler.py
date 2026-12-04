@@ -1,15 +1,18 @@
 import json
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import datetime, time, timedelta
 from pathlib import Path
 
-
 DATA_FILE = Path("appointments.json")
+APPOINTMENT_LENGTH = timedelta(minutes=30)
+OFFICE_OPEN = time(9, 0)
+OFFICE_CLOSE = time(17, 0)
 
 
 @dataclass
 class Appointment:
     """Represents one scheduled appointment."""
+
     appointment_id: int
     patient_name: str
     doctor_name: str
@@ -44,7 +47,6 @@ class AppointmentRepository:
         """Load appointments from the JSON file."""
         if not self.data_file.exists():
             return []
-
         try:
             with open(self.data_file, "r", encoding="utf-8") as file:
                 data = json.load(file)
@@ -54,10 +56,8 @@ class AppointmentRepository:
             raise ValueError("Appointment file is corrupted and could not be loaded.")
         except OSError:
             raise ValueError("Appointment file could not be read.")
-
         if not isinstance(data, list):
             return []
-
         return data
 
     def save(self, appointments):
@@ -77,6 +77,11 @@ class AppointmentScheduler:
         raw_appointments = self.repository.load()
         return [Appointment.from_dict(appointment) for appointment in raw_appointments]
 
+    def reload_appointments(self):
+        """Refresh appointments and the next ID from the repository."""
+        self.appointments = self.load_appointments()
+        self.next_id = self.get_next_id()
+
     def save_appointments(self):
         """Save the appointment list to the repository."""
         appointment_data = [appointment.to_dict() for appointment in self.appointments]
@@ -86,7 +91,6 @@ class AppointmentScheduler:
         """Find the next appointment ID based on saved appointments."""
         if not self.appointments:
             return 1
-
         ids = [appointment.appointment_id for appointment in self.appointments]
         return max(ids) + 1
 
@@ -119,7 +123,55 @@ class AppointmentScheduler:
                 return False
         return True
 
-    def add_appointment(self, patient_name, doctor_name, date_text, time_text, reason=""):
+    def available_times(self, doctor_name, date_text):
+        """Return half-hour openings during weekday office hours."""
+        if not doctor_name.strip():
+            raise ValueError("Doctor name is required.")
+        if not self.validate_date(date_text):
+            raise ValueError("Date must be in YYYY-MM-DD format.")
+        appointment_date = datetime.strptime(date_text, "%Y-%m-%d").date()
+        if appointment_date.weekday() >= 5:
+            return []
+        start = datetime.combine(appointment_date, OFFICE_OPEN)
+        closing = datetime.combine(appointment_date, OFFICE_CLOSE)
+        booked = [
+            datetime.combine(
+                appointment_date, datetime.strptime(appointment.time, "%H:%M").time()
+            )
+            for appointment in self.appointments
+            if appointment.doctor_name.strip().lower() == doctor_name.strip().lower()
+            and datetime.strptime(appointment.date, "%Y-%m-%d").date()
+            == appointment_date
+        ]
+        available = []
+        while start + APPOINTMENT_LENGTH <= closing:
+            if all(
+                start + APPOINTMENT_LENGTH <= booked_start
+                or start >= booked_start + APPOINTMENT_LENGTH
+                for booked_start in booked
+            ):
+                available.append(start.strftime("%H:%M"))
+            start += APPOINTMENT_LENGTH
+        return available
+
+    def next_available_dates(self, doctor_name, date_text, count=7):
+        """Find up to count later dates with at least one opening."""
+        if not doctor_name.strip():
+            raise ValueError("Doctor name is required.")
+        if not self.validate_date(date_text):
+            raise ValueError("Date must be in YYYY-MM-DD format.")
+        current_date = datetime.strptime(date_text, "%Y-%m-%d").date()
+        available_dates = []
+        while len(available_dates) < count and current_date < datetime.max.date():
+            current_date += timedelta(days=1)
+            date_text = current_date.isoformat()
+            if self.available_times(doctor_name, date_text):
+                available_dates.append(date_text)
+        return available_dates
+
+    def add_appointment(
+        self, patient_name, doctor_name, date_text, time_text, reason=""
+    ):
         """Add one appointment and save it to the data file."""
         if not patient_name.strip():
             raise ValueError("Patient name is required.")
@@ -134,7 +186,6 @@ class AppointmentScheduler:
             raise ValueError(
                 f"That date and time are already booked for Dr. {normalized_doctor_name}."
             )
-
         appointment = Appointment(
             appointment_id=self.next_id,
             patient_name=patient_name.strip(),
@@ -143,7 +194,6 @@ class AppointmentScheduler:
             time=time_text,
             reason=reason.strip(),
         )
-
         self.appointments.append(appointment)
         self.next_id += 1
         self.save_appointments()
@@ -155,13 +205,47 @@ class AppointmentScheduler:
 
     def cancel_appointment(self, appointment_id):
         """Remove and return one appointment if it exists."""
-        for index, appointment in enumerate(self.appointments):
-            if appointment.appointment_id == appointment_id:
-                cancelled = self.appointments.pop(index)
-                self.save_appointments()
-                return cancelled
-        raise ValueError(f"Appointment {appointment_id} not found.")
+        return self.cancel_appointments([appointment_id])[0]
 
+    def cancel_appointments(self, appointment_ids):
+        """Remove and return the selected appointments after validating all IDs."""
+        selected_ids = list(dict.fromkeys(appointment_ids))
+        if not selected_ids:
+            raise ValueError("Select an appointment first.")
+        by_id = {
+            appointment.appointment_id: appointment for appointment in self.appointments
+        }
+        for appointment_id in selected_ids:
+            if appointment_id not in by_id:
+                raise ValueError(f"Appointment {appointment_id} not found.")
+        selected = set(selected_ids)
+        remaining = [
+            appointment
+            for appointment in self.appointments
+            if appointment.appointment_id not in selected
+        ]
+        self.repository.save([appointment.to_dict() for appointment in remaining])
+        self.appointments = remaining
+        return [by_id[appointment_id] for appointment_id in selected_ids]
+
+    def cancel_appointment_by_name(self, patient_name):
+        """Cancel the only appointment matching a patient's name."""
+        normalized_name = patient_name.strip().lower()
+        if not normalized_name:
+            raise ValueError("Patient name is required.")
+        matches = [
+            appointment
+            for appointment in self.appointments
+            if appointment.patient_name.lower() == normalized_name
+        ]
+        if not matches:
+            raise ValueError(f"No appointments found for {patient_name.strip()}.")
+        if len(matches) > 1:
+            raise ValueError(
+                f"Multiple appointments found for {patient_name.strip()}; "
+                "cancel by appointment ID."
+            )
+        return self.cancel_appointment(matches[0].appointment_id)
 
 
 def display_appointments(appointments):
@@ -169,7 +253,6 @@ def display_appointments(appointments):
     if not appointments:
         print("No appointments scheduled.")
         return
-
     for appointment in appointments:
         print(
             f"ID: {appointment.appointment_id} | "
@@ -187,7 +270,6 @@ def add_appointment_from_input(scheduler):
     date_text = input("Appointment date (YYYY-MM-DD): ")
     time_text = input("Appointment time (HH:MM): ")
     reason = input("Reason for visit (optional): ")
-
     try:
         appointment = scheduler.add_appointment(
             patient_name, doctor_name, date_text, time_text, reason
@@ -216,16 +298,13 @@ def main():
     except ValueError as error:
         print(f"Error: {error}")
         return
-
     while True:
         print("\nDoctor's Office Appointment Scheduler")
         print("1. Add appointment")
         print("2. View appointments")
         print("3. Cancel appointment")
         print("4. Exit")
-
         choice = input("Choose an option: ")
-
         if choice == "1":
             add_appointment_from_input(scheduler)
         elif choice == "2":
